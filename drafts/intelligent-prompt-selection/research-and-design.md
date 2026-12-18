@@ -77,6 +77,21 @@ A **prompt filter** decides, before each model call, which parts of the accumula
 
 **Takeaway:** every time the filter changes an earlier part of the prompt, the cache from that point on is lost. Filtering has to be infrequent and append-friendly, or the cost savings disappear.
 
+### 7. System 1 decision models
+
+A newer class of model returns typed, calibrated decisions instead of text: pick one option, yes/no with a probability, or a position on ordered levels. They are fast (hundreds of milliseconds) and cheap, so they suit judgment calls inside a loop, such as "does the agent still need this?".
+
+- **Jev** (TypeSafe AI, early access September 2026). Three primitives: **Choice** (one of your options), **Noul** (probability that a condition holds) and **Score** (probability-weighted position on 2–10 ordered levels you describe). Output can't fall outside your schema. Reported latency 70–500 ms. Python SDK `typesafe-sdk`, JS SDK `@typesafe-ai/sdk`, endpoint `POST /v1/systemone`. Also served through OpenRouter and Vercel AI Gateway. [TypeSafe docs](https://docs.typesafe.ai/llms.txt), [Vercel guide](https://vercel.com/kb/guide/typesafe-jev-and-ai-sdk), [Spice AI explainer](https://spice.ai/learn/typesafe-jev)
+- **jev-code** (community project). Wraps Jev as classify, check, score and rank tools for coding agents. Documents per-call limits of 64 items or checks, 250 candidates and about 120K characters, and warns that confidence is calibrated but not infallible. [github.com/FrancoisChastel/jev-code](https://github.com/FrancoisChastel/jev-code)
+- **Benchmarking Jev as an AI router and controller** (Lyzr). 21,314 routing, reranking and RAG-control calls for $0.72. Found it better at reranking than expected, and recommends asking all questions in one call, since separate sequential calls add about a second per turn. [lyzr.ai/blog](https://www.lyzr.ai/blog/jev-as-an-ai-router-and-controller/)
+- **When Does Selection Replace Extraction? A Pre-Registered Test of Agent Memory with a Typed Decision Model** (2026). At matched context, Jev was non-inferior to an LLM reranker for agent memory selection at about a third of the latency. The closest prior result to what we'd test. [arXiv:2609.34227](https://arxiv.org/abs/2609.34227)
+- **The Hitchhiker's Guide to System 1 Models** (2026). Survey of decision models. Describes an open way to read the same kind of decision from a frozen LLM in a single prefill, by scoring each option's log-probability. [arXiv:2610.33775](https://arxiv.org/abs/2610.33775)
+- Community proposals to use Jev for context selection and compaction: [Spring AI #7018](https://github.com/spring-projects/spring-ai/issues/7018), [RockBot #601](https://github.com/MarimerLLC/rockbot/issues/601). The RockBot issue flags that sending agent memory to an early-access vendor is a data-exposure concern.
+
+*Source caveat:* Jev launched after most of the literature above. Its facts here come from search results, the jev-code README and skill, and TypeSafe's SDK examples quoted in jev-code. TypeSafe's own docs and the arXiv papers couldn't be opened from this environment. Pricing is reported as about $0.042 per million input tokens with free output, from secondary sources only. Verify before publishing.
+
+**Takeaway:** a System 1 model can ask the filter's real question ("will the next step need this?") directly, with a calibrated probability, at a cost close to embeddings. Whether that beats plain similarity is exactly what the study tests.
+
 ### What the research agrees on
 
 1. Tool output is most of the bloat, and most of it stops mattering after a few steps.
@@ -131,7 +146,9 @@ score(u) = w_rel · relevance(u, query)      # embedding or cross-encoder rerank
          − w_red · redundancy(u, selected)  # MMR: near-duplicate of something already selected
 ```
 
-Start with fixed weights. Learning them is a later step (see open questions).
+Start with fixed weights. Learning them is a later step.
+
+**The relevance term is pluggable.** That one slot is what the comparative study swaps (embeddings or a System 1 model). Everything else stays the same in both arms, so any difference in results comes from the scorer.
 
 ### 4. Choose a form for each unit within a token budget
 
@@ -189,27 +206,131 @@ def build_view(store, query, budget, k_recent=3):
     return order_for_attention(view, query)
 ```
 
-### How we'd test it
+## Comparative study: System 1 vs embeddings vs no filter
 
-- **Baselines:** raw history; observation masking with last K=3 kept; LLM summary at threshold.
-- **Variants:** relevance only; plus recency and importance; plus pruning; plus `recall`.
-- **Tasks:** a SWE-bench Verified subset, or a smaller set of our own multi-step tasks.
-- **Metrics:** task success, total and peak tokens, cost including cache effects, cache hit rate, number of `recall` calls (high means the filter is too aggressive), and latency added by scoring.
+### Question
 
-## Open questions for you
+For a ReAct agent in LangGraph, does a goal-aware prompt filter improve cost and success over no filter? And is a System 1 decision model (Jev) a better judge of what to keep than embedding similarity, at the same token budget?
 
-1. **Which agent setup should the design target?** A framework (LangGraph, OpenHands, smolagents, Claude Agent SDK) or a plain hand-written loop.
-2. **How should relevance be scored?** Embeddings (cheap, weaker), a cross-encoder reranker such as Provence (better, about 400M parameters), or the agent model's own signals (best, but needs model internals).
-3. **Is training in scope?** Fixed weights only, or should the post also cover learning the weights or the compressor (ACON-style guideline tuning, LLMLingua-2-style distillation)?
-4. **Should the post include runnable code and benchmark numbers,** or stay a design and explainer piece?
+### Arms
+
+Every arm uses the same agent model, tools, prompts, temperature and tasks.
+
+| Arm | What it does | Why it's here |
+|---|---|---|
+| **A. No filter** | Full history every step | The control the user asked for |
+| **B. Masking** | Last K=3 observations in full, older ones become placeholders | The literature's bar (Complexity Trap, SWE-agent, Anthropic context editing). A scorer that can't beat it isn't worth its cost |
+| **C. Embeddings filter** | Prompt filter with relevance = cosine similarity between the goal query and each unit | The cheap, standard way to score relevance |
+| **D. System 1 filter** | Prompt filter with relevance from Jev's typed decisions | The approach under test |
+| **E. Hybrid** *(optional)* | Embeddings shortlist, then Jev decides only borderline units | Tests whether it's worth paying Jev for every unit |
+
+C, D and E share the store, tiers, `recall`, ordering and cache policy, and differ only in the relevance scorer.
+
+### How each scorer works
+
+**Embeddings (C).** Embed the query (task + latest thought + `focus`) and each unit. Relevance is the cosine similarity. Map similarity to a form (full, pruned or masked) with two thresholds tuned on a small dev set. For pruning, embed sentences or lines and keep the top ones.
+
+**System 1 (D).** One batched `system_one` call per re-filter. The state holds the evidence as named fields, and each unit gets one Score question whose levels map straight onto the filter's three forms:
+
+```python
+from typesafe_sdk import Score, TypeSafeClient
+
+LEVELS = [
+    "Not needed: superseded, duplicated, or unrelated to the next step. Safe to hide.",
+    "Background: a few lines of it may matter. A short excerpt is enough.",
+    "Needed now: the next step depends on facts, errors, file contents or IDs in it.",
+]
+
+def jev_relevance(client, goal, thought, focus, units):
+    state = {"goal": goal, "latest_thought": thought, "focus": focus,
+             "units": {u.id: excerpt(u) for u in units}}
+    questions = {u.id: Score(
+        instructions=f"How much does the agent need `units.{u.id}` to choose and carry out "
+                     f"its next step toward `goal`, given `latest_thought` and `focus`?",
+        criteria=LEVELS) for u in units}
+    result = client.system_one(state=state, questions=questions)
+    return {uid: result.scores[uid] for uid in questions}   # value + confidence per unit
+```
+
+*(Field names follow the jev-code SDK example. Confirm exact attribute names against TypeSafe's SDK page before running.)*
+
+- **Batching.** Up to 64 questions and about 120K characters per call, so the filter splits candidates into chunks of 64 or fewer and sends them in parallel.
+- **Excerpts.** Long tool outputs are cut to the head and tail plus the lines that match the query, so they fit the character limit. Excerpting is applied identically in C.
+- **Low confidence.** When Jev's confidence is low, the unit is kept in pruned form rather than masked. That keeps the cheaper mistake.
+- **Line-level pruning.** For a "Background" unit, a second batched call can rank its lines (one Noul per line) to choose the excerpt.
+
+### LangGraph integration
+
+- **Agent:** the prebuilt ReAct agent (LangChain v1 `create_agent`, built on LangGraph).
+- **Filter:** a model-call middleware (`wrap_model_call`, or `pre_model_hook` returning `llm_input_messages` in `langgraph-prebuilt`). It rewrites only the messages sent to the model, so the graph state keeps the full history. That is exactly the "store plus view" design.
+- **`recall(id)`:** an ordinary tool that looks the unit up in the graph state.
+- **Scorers:** each scorer is one class behind a shared `RelevanceScorer` interface. Switching arms is a config flag.
+- **Tracing:** LangSmith or OpenTelemetry tracing records per-step tokens, cache reads and scorer latency.
+
+*(LangGraph's hook and middleware names have changed across releases. Pin a version and confirm the hook before building.)*
+
+### Tasks
+
+The tasks need long, tool-heavy trajectories where old output really matters later. Candidates:
+
+1. **Long-horizon search** on a fixed corpus, such as BrowseComp-Plus or multi-hop QA over a local search tool. It's reproducible and is the setting where the 2026 context rot paper found agents giving up.
+2. **Coding:** a SWE-bench Verified subset. Most comparable to the masking literature, but the heaviest to run.
+3. **A synthetic "needle in old output" suite:** facts planted in an early tool result that a later step needs. A cheap, direct test of reversibility and of scorer recall.
+
+### Metrics
+
+| Group | Metric |
+|---|---|
+| Outcome | Task success rate, with paired comparison per task (McNemar) and a 95% CI |
+| Cost | Total and peak input tokens, $ per task (agent and scorer together), cache hit rate |
+| Speed | Wall-clock time per task, scorer latency per re-filter |
+| Selection quality | Recall and precision of kept units against an oracle: units the full-context run actually used later, labelled by citations of their file names and IDs plus an LLM judge on a sample |
+| Filter behaviour | `recall()` calls per task (too many means the filter is too aggressive), share of units in each form |
+
+The **selection-quality** metric is the cleanest head-to-head between Jev and embeddings. It scores both on the same saved trajectories offline, without agent noise, so it can run before any full agent runs.
+
+### Protocol
+
+1. Record trajectories with arm A (no filter) and label the oracle units.
+2. Offline: score those trajectories with C and D at the same budgets (for example 25%, 50% and 75% of raw tokens). Plot selection recall against budget. This step is cheap and fast.
+3. Online: run all arms on the task set, 3 seeds each, at a fixed budget chosen from step 2.
+4. Ablations on the best arm: drop `recall`, drop the recency and importance terms (relevance only), change K, and turn off the cache-aware schedule.
+
+### Hypotheses
+
+- **H1:** B, C and D all cut tokens by 40% or more against A without losing success. The literature suggests filtering helps quality on long tasks.
+- **H2:** D beats C on selection recall at the same budget, because it judges need, not topical similarity. A failure log about an unrelated module can still be about the same topic.
+- **H3:** D's extra cost and latency per step stay small next to the agent model's tokens it saves.
+- **H4:** C may not beat B. If so, that's a finding worth reporting: similarity alone isn't enough.
+
+### Threats to validity
+
+- **Agent variance:** handled with multiple seeds and a paired analysis.
+- **Oracle labels** lean on the no-filter run's own choices, so they're checked with a judge on a sample.
+- **Jev is early access:** versions change, so pin `jev-1.13` (or the current version) and record it.
+- **Data exposure:** sending agent history to a third-party API is an issue for real workloads. Note it in the post.
+- **Open reproduction:** a frozen-LLM System 1 arm (the log-probability method from the Hitchhiker's Guide) could be added for readers without a TypeSafe key.
+
+## Decided so far
+
+- **Target framework:** LangGraph.
+- **Study:** System 1 (Jev) against embeddings, both benchmarked against no filter, with observation masking as a reference baseline.
+
+## Open questions
+
+1. **Tasks:** long-horizon search, a SWE-bench subset, the synthetic needle suite, or a mix?
+2. **Agent model:** which LLM runs the agent (affects cost and caching numbers)?
+3. **Embedding model:** a hosted one (for example OpenAI `text-embedding-3-small`) or an open one (for example Qwen3-Embedding or BGE)?
+4. **Include the hybrid arm (E)** and the open frozen-LLM System 1 arm, or keep the study to four arms?
+5. **Blog depth:** full code and results in one post, or a two-part series (design, then results)?
 
 ## Proposed blog outline
 
 1. The problem: a ReAct loop re-reads its whole history on every step (with a token-growth chart).
 2. Why more context hurts: Lost in the Middle, distraction, context rot.
 3. The baseline to beat: observation masking.
-4. Scoring what matters: relevance to the current goal, recency, importance, redundancy.
-5. Keep it reversible: placeholders and `recall`.
-6. Don't break the cache.
-7. The design end to end, with code.
-8. How to evaluate it, and what to try next.
+4. A prompt filter: units, tiers, placeholders and `recall`, and don't break the cache.
+5. Two ways to judge relevance: embedding similarity vs a System 1 decision model.
+6. The study: setup in LangGraph, arms and metrics.
+7. Results: tokens, cost, success, selection recall against budget.
+8. What I'd use in production, and what to try next.
