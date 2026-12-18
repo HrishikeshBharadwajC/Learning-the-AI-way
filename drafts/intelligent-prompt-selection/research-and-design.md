@@ -315,22 +315,32 @@ The **selection-quality** metric is the cleanest head-to-head between Jev and em
 
 - **Target framework:** LangGraph.
 - **Study:** System 1 (Jev) against embeddings, both benchmarked against no filter, with observation masking as a reference baseline.
+- **Arms:** five. A (no filter), B (masking), C (embeddings), D (Jev) and E (hybrid).
+- **Tasks:** all three. Long-horizon search, the synthetic needle suite and a small SWE-bench Verified subset.
+- **Embeddings:** a hosted model (for example OpenAI `text-embedding-3-small`).
+- **Format:** a two-part series.
 
 ## Open questions
 
-1. **Tasks:** long-horizon search, a SWE-bench subset, the synthetic needle suite, or a mix?
-2. **Agent model:** which LLM runs the agent (affects cost and caching numbers)?
-3. **Embedding model:** a hosted one (for example OpenAI `text-embedding-3-small`) or an open one (for example Qwen3-Embedding or BGE)?
-4. **Include the hybrid arm (E)** and the open frozen-LLM System 1 arm, or keep the study to four arms?
-5. **Blog depth:** full code and results in one post, or a two-part series (design, then results)?
+1. **Agent model:** which LLM runs the agent? This affects the cost and caching numbers.
+2. **Run budget:** how many tasks per suite? This sets API spend across 5 arms × 3 seeds.
 
-## Proposed blog outline
+## Blog plan: two parts
+
+**Part 1: Choosing what an agent remembers** (design, publishable before any runs)
 
 1. The problem: a ReAct loop re-reads its whole history on every step (with a token-growth chart).
 2. Why more context hurts: Lost in the Middle, distraction, context rot.
 3. The baseline to beat: observation masking.
 4. A prompt filter: units, tiers, placeholders and `recall`, and don't break the cache.
 5. Two ways to judge relevance: embedding similarity vs a System 1 decision model.
-6. The study: setup in LangGraph, arms and metrics.
-7. Results: tokens, cost, success, selection recall against budget.
-8. What I'd use in production, and what to try next.
+6. The study plan: setup in LangGraph, the five arms, tasks and metrics.
+
+**Part 2: System 1 vs embeddings, measured** (after the runs)
+
+1. Recap of the setup.
+2. Offline: selection recall against budget, Jev vs embeddings.
+3. Online: success, tokens, cost and latency for all five arms across the three task suites.
+4. Where each scorer failed (worked examples).
+5. Ablations: `recall`, the recency and importance terms, K, cache schedule.
+6. What I'd use in production, and what to try next.
