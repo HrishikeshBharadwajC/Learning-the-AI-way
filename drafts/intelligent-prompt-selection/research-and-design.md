@@ -2,7 +2,24 @@
 
 Research notes and an initial design. Draft for the blog post. Not published on the site.
 
-## The problem
+## Reframe (18 Dec 2026)
+
+The filter's main job is selecting which parts of a **large system prompt** (rules, policies, procedures, examples, reference material) go into each model call of a ReAct loop. Trimming tool output is out of scope. Sections 1–6 below are kept as related work. The research that drives the current design is in section 0, and the current design and study plan are in the Part 1 draft: `posts/prompt-filter-for-large-system-prompts.md`.
+
+### 0. Large system prompts: research that drives the design
+
+- **IFScale** (Jaroslawicz et al., 2025). 20 models, up to 500 simultaneous instructions. The best model reaches only about 68% accuracy at 500, with a bias toward earlier instructions. [arXiv:2507.11538](https://arxiv.org/abs/2507.11538)
+- **ManyIFEval** (Harada et al., Findings of EMNLP 2025). The chance of satisfying all instructions falls quickly as their number grows (the "curse of instructions"). [arXiv:2509.21051](https://arxiv.org/abs/2509.21051)
+- **Prompt Design at Scale** (2026). Rule count from 10 to 160. Perfect-response rate is zero by 80 rules for every model, format and placement, and placement effects are model-specific. [arXiv:2607.19257](https://arxiv.org/abs/2607.19257)
+- **ITR: Dynamic System Instructions and Tool Exposure** (2026). Retrieves system-prompt fragments and tools per step, with always-on safety overlays and confidence-gated fallbacks. Reports a 95% drop in per-step tokens and 70% lower episode cost on its own benchmark. The closest prior work. [arXiv:2602.17046](https://arxiv.org/abs/2602.17046), [code](https://github.com/uriafranko/ITR)
+- **Signals and Queries** (2026). Selects which policies go in the prompt each turn, using a small per-policy classifier trained on LLM-generated signals and anti-signals. Compared against an LLM-judge ranker that needs about 36 calls per turn on a 36-policy benchmark. [arXiv:2610.29326](https://arxiv.org/abs/2610.29326)
+- **What Makes Good In-Context Examples for GPT-3?** (Liu et al., 2021). Select few-shot examples by similarity to the input. [arXiv:2101.06804](https://arxiv.org/abs/2101.06804)
+- **Skills evidence:** catalogue costs about 50–100 tokens per skill ([agentskills.io](https://agentskills.io/)). Triggering varies by model: 40 of 40 audits versus 0 of 40 with the same skills ([arXiv:2609.29454](https://arxiv.org/abs/2609.29454)). Similar descriptions trigger interchangeably ([O'Reilly](https://www.oreilly.com/radar/agent-skills-work-but-the-research-shows-most-teams-are-building-them-wrong/)). "Skill description osmosis", with regressions offsetting 59% of gains ([arXiv:2607.22520](https://arxiv.org/abs/2607.22520)). 43 of 46 context-overhead failures come from skill bodies ([arXiv:2608.11888](https://arxiv.org/abs/2608.11888)). Tool selection degrades past 30–50 tools ([Anthropic tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)).
+- **τ-bench / τ²-bench.** Tool-using agents bound by long natural-language policy documents. In the original, violating a policy scores zero. [arXiv:2406.12045](https://arxiv.org/abs/2406.12045)
+
+*Source caveat:* the 2026 papers were checked against search results only, because arxiv.org is blocked from this environment.
+
+## The original problem statement (tool output, now related work)
 
 A ReAct agent rebuilds its prompt on every step:
 
@@ -101,246 +118,38 @@ A newer class of model returns typed, calibrated decisions instead of text: pick
 5. Position matters. Put critical items at the start or end, not buried in the middle.
 6. Changing earlier prompt content breaks the KV cache, so filter in batches.
 
-## Initial design: a reversible, goal-aware prompt filter
+## Current design (summary)
 
-### Where it sits
+The full write-up is in the Part 1 draft. In short:
 
-```
-agent state ──▶ Context Store (append-only, full fidelity)
-                      │
-                      ▼
-              Prompt Filter ──▶ prompt view ──▶ LLM ──▶ thought + action (+ focus)
-                      ▲                                        │
-                      └──── recall(id) tool ◀──────────────────┘
-```
+- **Sections:** the system prompt is authored as sections with metadata (`kind`, `tools`, `requires`, `pinned`).
+- **Query:** the current situation: latest user message, latest thought, last action and an excerpt of its result, and an optional `focus`.
+- **Score:** relevance (pluggable: embeddings or Jev Noul per section) + prior by kind + tool link + stickiness.
+- **Thresholds by kind:** low for policies and rules (recall first), top 1–2 for examples, budget-filled for reference material.
+- **Dependencies:** each selected section pulls in what it `requires`.
+- **Action guard:** after the model proposes an action, any sections linked to that tool that weren't shown trigger one re-run with them added.
+- **Layout:** stable pinned core at the top (cached), then the append-only history (cached), then a small per-step guidance block that is never saved to history.
+- **Fallback:** a section-title index plus a `read_guidance(id)` tool.
+- **Audit:** every step logs which sections were selected, their scores and why.
 
-The store never deletes anything. The filter builds a **view** for each model call. The model can bring back anything that was hidden with a `recall` tool.
+## Study (current)
 
-### 1. Split the prompt into units
-
-| Unit | Examples | Default treatment |
-|---|---|---|
-| **Pinned** | System prompt, task, tool schemas, latest user message | Always in, never altered |
-| **Step header** | One step's thought and action | Kept; short |
-| **Observation** | Tool output, split into chunks (lines, sentences, sections) | Filtered |
-| **Notes** | Plan, to-do list, facts the agent chose to save | Kept; size-capped |
-| **Errors** | Failed actions and their error messages | Kept in short form (Manus: keep failures) |
-
-Every unit records its step number, token count, type, and a **pointer** to the full content: a store id, file path, URL, or the command that produced it.
-
-### 2. Build the query from the current goal
-
-Relevance is scored against the *current* goal, not only the original task:
-
-- the task statement,
-- the latest thought,
-- an optional `focus` field the agent writes with each action (borrowed from SWE-Pruner), for example "find where the auth token is refreshed".
-
-### 3. Score each unit
-
-```
-score(u) = w_rel · relevance(u, query)      # embedding or cross-encoder reranker
-         + w_rec · recency(u)               # decays with steps since u
-         + w_imp · importance(u)            # type-based: errors, decisions, user input score high
-         + w_ref · referenced(u)            # u's files, IDs or names appear in recent steps
-         − w_red · redundancy(u, selected)  # MMR: near-duplicate of something already selected
-```
-
-Start with fixed weights. Learning them is a later step.
-
-**The relevance term is pluggable.** That one slot is what the comparative study swaps (embeddings or a System 1 model). Everything else stays the same in both arms, so any difference in results comes from the scorer.
-
-### 4. Choose a form for each unit within a token budget
-
-1. **Pinned units** always go in.
-2. The **last K steps** go in at full fidelity (K≈3, matching Anthropic's default and SWE-agent).
-3. **Older step headers** go in as-is, since they're small and keep the story coherent.
-4. **Older observations** get one of three forms, chosen greedily by score per token until the budget is spent:
-   - **Full:** high score and small.
-   - **Pruned:** keep only the top-scoring sentences or lines (Provence / SWE-Pruner style).
-   - **Masked:** a one-line placeholder, for example
-     `[output of grep -r "refresh" src/ hidden: 4,210 tokens, id=obs_17. Use recall("obs_17") to see it.]`
-5. If even the masked skeleton is over budget, **fold** the oldest finished subtask into a short summary (AgentFold / compaction). This is the only lossy step, and the raw steps remain in the store.
-
-### 5. Order the view
-
-- Keep steps in chronological order so the reasoning reads coherently.
-- Pinned task at the top. Restate the current goal and the highest-scoring older evidence near the bottom, just before the new step (Lost in the Middle, LongLLMLingua).
-
-### 6. Respect the cache
-
-- Re-filter the older region only when the prompt crosses a soft limit (say 60% of the window) or every N steps, not on every call.
-- Between re-filters, only append, so the prefix stays cached.
-- When it does re-filter, change the oldest content first so the cached prefix stays as long as possible.
-- Track cache hit rate next to token count, since a filter that saves tokens but breaks the cache can cost more.
-
-### 7. Make it reversible
-
-- `recall(id)` brings a masked or pruned unit back in full for the next step.
-- A unit that is recalled gets a temporary importance boost, so it isn't masked again right away. This tackles the problem AttnCompress and QRAE raise: content that looked stale becomes relevant again.
-
-### Sketch
-
-```python
-def build_view(store, query, budget, k_recent=3):
-    pinned  = store.pinned()
-    recent  = store.steps(last=k_recent)
-    headers = store.step_headers(before=k_recent)
-    view    = pinned + headers + recent
-    remaining = budget - tokens(view)
-
-    candidates = store.observations(before=k_recent)
-    scored = sorted(candidates, key=lambda u: score(u, query, view) / tokens(u), reverse=True)
-
-    for u in scored:
-        for form in (full, pruned, masked):
-            piece = form(u, query)
-            if tokens(piece) <= remaining:
-                view.insert_chronologically(piece)
-                remaining -= tokens(piece)
-                break
-
-    if remaining < 0:
-        view = fold_oldest_subtask(view, store)
-
-    return order_for_attention(view, query)
-```
-
-## Comparative study: System 1 vs embeddings vs no filter
-
-### Question
-
-For a ReAct agent in LangGraph, does a goal-aware prompt filter improve cost and success over no filter? And is a System 1 decision model (Jev) a better judge of what to keep than embedding similarity, at the same token budget?
-
-### Arms
-
-Every arm uses the same agent model, tools, prompts, temperature and tasks.
-
-| Arm | What it does | Why it's here |
-|---|---|---|
-| **A. No filter** | Full history every step | The control the user asked for |
-| **B. Masking** | Last K=3 observations in full, older ones become placeholders | The literature's bar (Complexity Trap, SWE-agent, Anthropic context editing). A scorer that can't beat it isn't worth its cost |
-| **C. Embeddings filter** | Prompt filter with relevance = cosine similarity between the goal query and each unit | The cheap, standard way to score relevance |
-| **D. System 1 filter** | Prompt filter with relevance from Jev's typed decisions | The approach under test |
-| **E. Hybrid** *(optional)* | Embeddings shortlist, then Jev decides only borderline units | Tests whether it's worth paying Jev for every unit |
-
-C, D and E share the store, tiers, `recall`, ordering and cache policy, and differ only in the relevance scorer.
-
-### How each scorer works
-
-**Embeddings (C).** Embed the query (task + latest thought + `focus`) and each unit. Relevance is the cosine similarity. Map similarity to a form (full, pruned or masked) with two thresholds tuned on a small dev set. For pruning, embed sentences or lines and keep the top ones.
-
-**System 1 (D).** One batched `system_one` call per re-filter. The state holds the evidence as named fields, and each unit gets one Score question whose levels map straight onto the filter's three forms:
-
-```python
-from typesafe_sdk import Score, TypeSafeClient
-
-LEVELS = [
-    "Not needed: superseded, duplicated, or unrelated to the next step. Safe to hide.",
-    "Background: a few lines of it may matter. A short excerpt is enough.",
-    "Needed now: the next step depends on facts, errors, file contents or IDs in it.",
-]
-
-def jev_relevance(client, goal, thought, focus, units):
-    state = {"goal": goal, "latest_thought": thought, "focus": focus,
-             "units": {u.id: excerpt(u) for u in units}}
-    questions = {u.id: Score(
-        instructions=f"How much does the agent need `units.{u.id}` to choose and carry out "
-                     f"its next step toward `goal`, given `latest_thought` and `focus`?",
-        criteria=LEVELS) for u in units}
-    result = client.system_one(state=state, questions=questions)
-    return {uid: result.scores[uid] for uid in questions}   # value + confidence per unit
-```
-
-*(Field names follow the jev-code SDK example. Confirm exact attribute names against TypeSafe's SDK page before running.)*
-
-- **Batching.** Up to 64 questions and about 120K characters per call, so the filter splits candidates into chunks of 64 or fewer and sends them in parallel.
-- **Excerpts.** Long tool outputs are cut to the head and tail plus the lines that match the query, so they fit the character limit. Excerpting is applied identically in C.
-- **Low confidence.** When Jev's confidence is low, the unit is kept in pruned form rather than masked. That keeps the cheaper mistake.
-- **Line-level pruning.** For a "Background" unit, a second batched call can rank its lines (one Noul per line) to choose the excerpt.
-
-### LangGraph integration
-
-- **Agent:** the prebuilt ReAct agent (LangChain v1 `create_agent`, built on LangGraph).
-- **Filter:** a model-call middleware (`wrap_model_call`, or `pre_model_hook` returning `llm_input_messages` in `langgraph-prebuilt`). It rewrites only the messages sent to the model, so the graph state keeps the full history. That is exactly the "store plus view" design.
-- **`recall(id)`:** an ordinary tool that looks the unit up in the graph state.
-- **Scorers:** each scorer is one class behind a shared `RelevanceScorer` interface. Switching arms is a config flag.
-- **Tracing:** LangSmith or OpenTelemetry tracing records per-step tokens, cache reads and scorer latency.
-
-*(LangGraph's hook and middleware names have changed across releases. Pin a version and confirm the hook before building.)*
-
-### Tasks
-
-The tasks need long, tool-heavy trajectories where old output really matters later. Candidates:
-
-1. **Long-horizon search** on a fixed corpus, such as BrowseComp-Plus or multi-hop QA over a local search tool. It's reproducible and is the setting where the 2026 context rot paper found agents giving up.
-2. **Coding:** a SWE-bench Verified subset. Most comparable to the masking literature, but the heaviest to run.
-3. **A synthetic "needle in old output" suite:** facts planted in an early tool result that a later step needs. A cheap, direct test of reversibility and of scorer recall.
-
-### Metrics
-
-| Group | Metric |
-|---|---|
-| Outcome | Task success rate, with paired comparison per task (McNemar) and a 95% CI |
-| Cost | Total and peak input tokens, $ per task (agent and scorer together), cache hit rate |
-| Speed | Wall-clock time per task, scorer latency per re-filter |
-| Selection quality | Recall and precision of kept units against an oracle: units the full-context run actually used later, labelled by citations of their file names and IDs plus an LLM judge on a sample |
-| Filter behaviour | `recall()` calls per task (too many means the filter is too aggressive), share of units in each form |
-
-The **selection-quality** metric is the cleanest head-to-head between Jev and embeddings. It scores both on the same saved trajectories offline, without agent noise, so it can run before any full agent runs.
-
-### Protocol
-
-1. Record trajectories with arm A (no filter) and label the oracle units.
-2. Offline: score those trajectories with C and D at the same budgets (for example 25%, 50% and 75% of raw tokens). Plot selection recall against budget. This step is cheap and fast.
-3. Online: run all arms on the task set, 3 seeds each, at a fixed budget chosen from step 2.
-4. Ablations on the best arm: drop `recall`, drop the recency and importance terms (relevance only), change K, and turn off the cache-aware schedule.
-
-### Hypotheses
-
-- **H1:** B, C and D all cut tokens by 40% or more against A without losing success. The literature suggests filtering helps quality on long tasks.
-- **H2:** D beats C on selection recall at the same budget, because it judges need, not topical similarity. A failure log about an unrelated module can still be about the same topic.
-- **H3:** D's extra cost and latency per step stay small next to the agent model's tokens it saves.
-- **H4:** C may not beat B. If so, that's a finding worth reporting: similarity alone isn't enough.
-
-### Threats to validity
-
-- **Agent variance:** handled with multiple seeds and a paired analysis.
-- **Oracle labels** lean on the no-filter run's own choices, so they're checked with a judge on a sample.
-- **Jev is early access:** versions change, so pin `jev-1.13` (or the current version) and record it.
-- **Data exposure:** sending agent history to a third-party API is an issue for real workloads. Note it in the post.
-- **Open reproduction:** a frozen-LLM System 1 arm (the log-probability method from the Hitchhiker's Guide) could be added for readers without a TypeSafe key.
+- **Arms:** A full prompt (no filter), B skills (each section as a skill), C filter + embeddings, D filter + Jev, E hybrid.
+  - The masking arm was dropped, since tool output is now out of scope.
+  - The skills arm replaces it as the alternative the post argues against.
+- **Tasks:** τ²-bench, a synthetic rule-scaling suite (20 → 500 conditional rules with known triggers), and a coding suite under a large conventions guide.
+- **Metrics:** success, policy violations, pass^k, triggered-rule compliance, false application, selection recall and precision, run-to-run consistency of what's selected or loaded, system-prompt tokens per step, cost including the scorer, cache hit rate, latency, action-guard and `read_guidance` rates.
+- **Jev limits:** 64 questions and about 120K characters per call. Pin the version. Data exposure caveat.
 
 ## Decided so far
 
 - **Target framework:** LangGraph.
-- **Study:** System 1 (Jev) against embeddings, both benchmarked against no filter, with observation masking as a reference baseline.
-- **Arms:** five. A (no filter), B (masking), C (embeddings), D (Jev) and E (hybrid).
-- **Tasks:** all three. Long-horizon search, the synthetic needle suite and a small SWE-bench Verified subset.
-- **Embeddings:** a hosted model (for example OpenAI `text-embedding-3-small`).
+- **Scorers:** System 1 (Jev) and hosted embeddings, against no filter.
+- **Arms:** five.
 - **Format:** a two-part series.
 
 ## Open questions
 
-1. **Agent model:** which LLM runs the agent? This affects the cost and caching numbers.
-2. **Run budget:** how many tasks per suite? This sets API spend across 5 arms × 3 seeds.
-
-## Blog plan: two parts
-
-**Part 1: Choosing what an agent remembers** (design, publishable before any runs)
-
-1. The problem: a ReAct loop re-reads its whole history on every step (with a token-growth chart).
-2. Why more context hurts: Lost in the Middle, distraction, context rot.
-3. The baseline to beat: observation masking.
-4. A prompt filter: units, tiers, placeholders and `recall`, and don't break the cache.
-5. Two ways to judge relevance: embedding similarity vs a System 1 decision model.
-6. The study plan: setup in LangGraph, the five arms, tasks and metrics.
-
-**Part 2: System 1 vs embeddings, measured** (after the runs)
-
-1. Recap of the setup.
-2. Offline: selection recall against budget, Jev vs embeddings.
-3. Online: success, tokens, cost and latency for all five arms across the three task suites.
-4. Where each scorer failed (worked examples).
-5. Ablations: `recall`, the recency and importance terms, K, cache schedule.
-6. What I'd use in production, and what to try next.
+1. **Agent model:** which LLM runs the agent?
+2. **Run budget:** how many tasks per suite?
+3. **Coding suite:** keep it, or replace it with a second policy-heavy suite?
