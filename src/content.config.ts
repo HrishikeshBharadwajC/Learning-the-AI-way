@@ -11,6 +11,7 @@ const blog = defineCollection({
     updated: z.coerce.date().optional(),
     tags: z.array(z.string()).default([]),
     draft: z.boolean().default(false),
+    image: z.string().optional(), // social preview image, 1200×627, e.g. /images/my-post/card.png
   }),
 });
 

@@ -18,7 +18,7 @@ const { Content } = await render(post);
 const { minutes, tokens } = readingStats(post.body);
 ---
 
-<Base title={post.data.title} description={post.data.description} type="article">
+<Base title={post.data.title} description={post.data.description} type="article" image={post.data.image}>
   <article>
     <header class="post-head">
       <div class="frame inner">

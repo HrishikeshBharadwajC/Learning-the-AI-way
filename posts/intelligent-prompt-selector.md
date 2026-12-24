@@ -1,9 +1,9 @@
 ---
 title: "When the system prompt gets too big: designing an intelligent prompt selector"
 description: Long system prompts make agents worse, and skills don't fix it at scale. This post proposes an intelligent prompt selector that sends the model only the parts that matter.
-date: 2026-12-18
+date: 2026-12-24
 tags: [agentic-systems, building-with-llms, context-engineering]
-draft: true
+image: /images/prompt-selector/social-card.png
 ---
 
 Every agent I've worked on follows the same path. It starts with a short system prompt: a role, a few rules and an output format. Then it meets real users. Someone finds an edge case, so you add a rule. Legal sends a policy, so you add that too. The agent keeps getting refunds wrong, so you add three examples. Six months later the system prompt is 25,000 tokens long, and the agent follows it *worse* than when it was short.
