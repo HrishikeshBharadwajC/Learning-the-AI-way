@@ -1,6 +1,6 @@
 ---
-title: "When the system prompt gets too big, part 1: filtering what your agent reads"
-description: Long system prompts make agents worse, and skills don't fix it at scale. Here's the design of a prompt filter I'm going to test with a System One model and with embeddings.
+title: "When the system prompt gets too big: designing a prompt filter for agents"
+description: Long system prompts make agents worse, and skills don't fix it at scale. Here's a design for a prompt filter that sends the model only the parts that matter.
 date: 2026-12-18
 tags: [agentic-systems, building-with-llms, context-engineering]
 draft: true
@@ -12,7 +12,7 @@ The usual advice is "move it into skills". I don't think that works at scale eit
 
 What I want instead is a **prompt filter**. Before each call to the model, it picks the parts of the system prompt that matter right now and sends only those.
 
-This is part 1 of 2. It covers the problem, what the research says, skills versus a filter, and the design. In part 2 I'll test two ways of picking the right parts, and compare them with sending the whole prompt and with skills.
+This post covers the problem, what the research says, how a filter compares with skills, and the design.
 
 ## The problem: the whole prompt, every step
 
@@ -152,7 +152,7 @@ The filter runs before the model call, so it can't know which tool the agent is 
 
 ### Leave a way back
 
-The agent also sees a one-line list of section titles, and can call `read_guidance(id)` if it knows it needs one. That's the skills approach, but only as a backup. Part 2 will check how often it's used, and whether the list is worth its tokens.
+The agent also sees a one-line list of section titles, and can call `read_guidance(id)` if it knows it needs one. That's the skills approach, but only as a backup.
 
 ### Log every choice
 
@@ -190,7 +190,7 @@ The catch is that embeddings measure whether two texts are *about the same thing
 
 System One models are a new kind of model that don't write text. They answer questions you define, in a fixed format: pick one option, yes or no, or a position on a scale you describe. Each answer comes with a probability you can trust: when the model says 80%, it should be right about 80% of the time. They answer in a few hundred milliseconds and cost closer to embeddings than to a normal LLM call.
 
-I'm using **Jev** from TypeSafe AI. It has three kinds of question: Choice (pick one), Noul (yes or no, with a probability) and Score (a position on a scale).
+This design uses **Jev** from TypeSafe AI. It has three kinds of question: Choice (pick one), Noul (yes or no, with a probability) and Score (a position on a scale).
 
 That lets the filter ask exactly what it wants to know, for every section, in one call:
 
@@ -214,51 +214,19 @@ def system_one_match(client, situation, sections):
 
 Because the answer is a real probability, the cut-off means something. "Include any policy with at least a 20% chance of applying" is a rule you can reason about and tune. And the check still happens at a fixed point in my code, with cut-offs I set and log. That's the difference from skills: a model helps make the choice, but it doesn't decide whether the choice gets made.
 
-There's early evidence this works. In one study of agent memory, Jev picked as well as an LLM at about a third of the time ([2026](https://arxiv.org/abs/2609.34227)). Lyzr ran 21,314 routing and ranking calls on it for $0.72 ([Lyzr](https://www.lyzr.ai/blog/jev-as-an-ai-router-and-controller/)). Neither tested picking parts of a system prompt inside an agent loop, which is what part 2 does.
+There's early evidence this works. In one study of agent memory, Jev picked as well as an LLM at about a third of the time ([2026](https://arxiv.org/abs/2609.34227)). Lyzr ran 21,314 routing and ranking calls on it for $0.72 ([Lyzr](https://www.lyzr.ai/blog/jev-as-an-ai-router-and-controller/)). Neither looked at picking parts of a system prompt inside an agent loop.
 
-## The test
-
-I'll compare five setups. All of them use the same agent model, tools and tasks:
-
-| | Setup | What it shows |
-|---|---|---|
-| **A** | Full system prompt, no filter | What happens if you do nothing |
-| **B** | Skills: each section becomes a skill the agent can load | The common alternative |
-| **C** | Filter, scored with embeddings | The usual way to score |
-| **D** | Filter, scored with Jev | The System One way |
-| **E** | Embeddings pick a shortlist, Jev decides the unclear ones | Whether Jev is worth running on every section |
-
-C, D and E are identical except for how sections are scored, so any difference between them comes from the scoring.
-
-**Tasks.** Three sets:
-- **τ²-bench** (airline, retail and telecom), the follow-up to [τ-bench](https://arxiv.org/abs/2406.12045). Customer-service agents use tools and must follow a long policy document.
-- **A rule-scaling set I'll build.** The system prompt grows from 20 to 500 rules, and each task triggers a known handful. This gives the chart I care about most: how well each setup follows rules as the number of rules grows.
-- **A coding set.** Coding tasks under a long style guide, scored on whether the task is solved and whether the style rules are followed.
-
-**What I'll measure:**
-- **Results:** tasks solved and policies broken. For τ²-bench, also how often the agent solves the same task on every repeated try.
-- **Rule-following:** of the rules a task triggered, how many were followed, and how often a rule was applied where it shouldn't be.
-- **Picking:** of the sections that applied, how many the filter sent, and how many of the sent sections actually applied. In the rule-scaling set, I know the right answer for every task.
-- **Consistency:** run the same input five times and see how much the chosen (or loaded) sections change. This tests the claim that skills vary from run to run.
-- **Cost and speed:** prompt tokens per step, total cost including the scorer, how much of the prompt was served from the cache, time taken, and how often the pre-action check and `read_guidance` were used.
-
-**What I expect:**
-1. With the full prompt, the agent follows fewer rules as rules are added, as the research above predicts. The filters hold up much better, and their prompt size stays about the same.
-2. Skills get worse as the list grows, and change more from run to run.
-3. Jev picks the right sections more often than embeddings, especially for rules triggered by a fact in a tool result rather than by the user's words.
-4. The pre-action check catches most of what the filter misses, for little extra cost.
-
-**Two warnings.** Jev is in early access, so I'll fix and report the version I use. And sending your system prompt and conversations to another company's API is a real privacy question for production use.
+One caution: sending your system prompt and conversations to another company's API is a real privacy question for production use.
 
 ## What this post isn't about
 
 This filter is about the *instructions* side of the prompt. Agents have a second problem: tool results piling up in the conversation. That has its own research, such as hiding old tool results ([The Complexity Trap](https://arxiv.org/abs/2508.21433)) and Anthropic's [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing). It's a topic for another post.
 
-## What's next
+## Next article
 
-Part 2 will have the numbers: how well each scorer picks sections on the rule-scaling set, then results, rule-following, consistency and cost for all five setups, with examples of where each one went wrong.
+The next article puts this design to the test. It compares the two ways of scoring, embeddings and Jev, against sending the full prompt and against skills. The tests use policy-heavy agent tasks and a prompt that grows from 20 to 500 rules.
 
-If you've tamed a big system prompt in production, especially if skills worked better for you than I expect, I'd like to hear about it on [LinkedIn](https://www.linkedin.com/in/hrishikeshbharadwaj).
+If you've tamed a big system prompt in production, especially if skills worked better for you, I'd like to hear about it on [LinkedIn](https://www.linkedin.com/in/hrishikeshbharadwaj).
 
 ## References
 
@@ -291,7 +259,6 @@ If you've tamed a big system prompt in production, especially if skills worked b
 - [When Does Selection Replace Extraction? A Pre-Registered Test of Agent Memory with a Typed Decision Model](https://arxiv.org/abs/2609.34227), 2026
 - Lyzr, [Benchmarking Jev as an AI Router and Controller](https://www.lyzr.ai/blog/jev-as-an-ai-router-and-controller/), 2026
 
-**Agents and benchmarks**
+**Agents**
 - Yao et al., [ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629), 2022
-- Yao et al., [τ-bench](https://arxiv.org/abs/2406.12045), 2024
 - Lindenbauer et al., [The Complexity Trap](https://arxiv.org/abs/2508.21433), 2025
