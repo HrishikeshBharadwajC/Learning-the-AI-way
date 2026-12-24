@@ -1,6 +1,6 @@
 ---
-title: "When the system prompt gets too big: designing a prompt filter for agents"
-description: Long system prompts make agents worse, and skills don't fix it at scale. Here's a design for a prompt filter that sends the model only the parts that matter.
+title: "When the system prompt gets too big: designing an intelligent prompt selector"
+description: Long system prompts make agents worse, and skills don't fix it at scale. This post proposes an intelligent prompt selector that sends the model only the parts that matter.
 date: 2026-12-18
 tags: [agentic-systems, building-with-llms, context-engineering]
 draft: true
@@ -8,23 +8,24 @@ draft: true
 
 Every agent I've worked on follows the same path. It starts with a short system prompt: a role, a few rules and an output format. Then it meets real users. Someone finds an edge case, so you add a rule. Legal sends a policy, so you add that too. The agent keeps getting refunds wrong, so you add three examples. Six months later the system prompt is 25,000 tokens long, and the agent follows it *worse* than when it was short.
 
-The usual advice is "move it into skills". I don't think that works at scale either, and this post explains why.
+The usual advice is to move it into skills. As the evidence below shows, that doesn't hold up at scale either.
 
-What I want instead is a **prompt filter**. Before each call to the model, it picks the parts of the system prompt that matter right now and sends only those.
+This post proposes an alternative: an **intelligent prompt selector**. Before each call to the model, it selects the parts of the system prompt that matter right now and sends only those.
 
-This post covers the problem, what the research says, how a filter compares with skills, and the design.
+It covers the problem, what the research says, how a selector compares with skills, and the design.
 
 ## The problem: the whole prompt, every step
 
-Most agents work in a loop called ReAct ([Yao et al., 2022](https://arxiv.org/abs/2210.03629)). At each step the model thinks, picks an action such as calling a tool, sees the result, and goes again. Every step is a new call to the model, and every call includes the full system prompt:
+Most agents work in a loop called ReAct ([Yao et al., 2022](https://arxiv.org/abs/2210.03629)). At each step the model thinks, picks an action such as calling a tool, sees the result, and goes again. Every step is a new call to the model, and every call includes the full system prompt.
 
-```
-[ role | 140 rules | 30 policies | 12 procedures | 25 examples | output format ]   ← sent every step
-+ the conversation and steps so far
-+ next step: think → act
-```
+A large system prompt is really a stack of sections: a role, safety rules, policies, procedures, examples and reference material. Here's what that looks like for a customer-service agent handling a refund:
 
-At any single step, maybe five of those rules matter. An agent handling a refund needs the refund policy, the identity check and the output format. It doesn't need the baggage rules or the twelve examples about rebooking. But it gets all of them, every step, and has to work out for itself which ones apply.
+<figure>
+  <a href="/images/prompt-selector/large-prompt.svg"><img src="/images/prompt-selector/large-prompt.svg" alt="A 25,000-token system prompt drawn as a stack of twelve sections. Four are always needed (role, safety, output format, how to call tools), two are needed for the refund step (refund policies and identity checks), and six are not needed but are still sent: baggage rules, loyalty tiers, rebooking procedures, fare rules, 25 worked examples, and escalation and legal." width="760" height="628" loading="lazy"></a>
+  <figcaption>At this step the agent needs about 5,900 of the 25,000 tokens it's sent.</figcaption>
+</figure>
+
+An agent handling a refund needs the refund policy, the identity check and the output format. It doesn't need the baggage rules or the examples about rebooking. But it gets all of them, every step, and has to work out for itself which ones apply.
 
 ## Why a longer prompt makes the agent worse
 
@@ -70,9 +71,9 @@ When a skill is loaded, its text stays in the conversation for the rest of the t
 
 Put together, this is why skills don't scale as a fix for a big system prompt. The more you add, the more tokens you spend listing them, the less reliably the right one loads, and the more they pile up once loaded.
 
-### When to use skills and when to use a prompt filter
+### When to use skills and when to use an intelligent prompt selector
 
-| | Skills | Prompt filter |
+| | Skills | Intelligent prompt selector |
 |---|---|---|
 | **How it works** | The agent asks for what it needs | Your code picks what to send before each call |
 | **Who decides** | The model, by reading descriptions | Your code, using scores and cut-offs you set |
@@ -83,11 +84,11 @@ Put together, this is why skills don't scale as a fix for a big system prompt. T
 | **Good for** | A handful of self-contained jobs, often with scripts or files, that the agent knows when to reach for ("build a spreadsheet", "run the release checklist") | Many rules, policies and examples that must apply *whenever the situation matches*, not when the agent remembers to look |
 | **Not good for** | Dozens of overlapping skills, or rules that must be followed every time | A system prompt that's short enough to follow as it is |
 
-You can also use both. When the list of skills gets too long, a filter can choose which skill descriptions to show at each step, the same way tool search does for tools.
+You can also use both. When the list of skills gets too long, a selector can choose which skill descriptions to show at each step, the same way tool search does for tools.
 
-## What the filter needs to get right
+## What the selector needs to get right
 
-Others have tried picking parts of the prompt before. [ITR](https://arxiv.org/abs/2602.17046) picks pieces of the system prompt and tools at each step. [Signals and Queries](https://arxiv.org/abs/2610.29326) ([Marcovitz, 2026](https://arxiv.org/abs/2610.29326)) trains a small classifier for each policy to decide whether to include it. Picking examples that look like the current input goes back to [Liu et al., 2021](https://arxiv.org/abs/2101.06804). Based on that work and my own agents, the filter needs to do six things:
+Others have tried picking parts of the prompt before. [ITR](https://arxiv.org/abs/2602.17046) picks pieces of the system prompt and tools at each step. [Signals and Queries](https://arxiv.org/abs/2610.29326) ([Marcovitz, 2026](https://arxiv.org/abs/2610.29326)) trains a small classifier for each policy to decide whether to include it. Picking examples that look like the current input goes back to [Liu et al., 2021](https://arxiv.org/abs/2101.06804). Based on that work and on building agents, the selector needs to do six things:
 
 1. **Prefer including too much over missing a rule.** Leaving out a rule that applies is worse than including one that doesn't. Examples and background material can be cut harder.
 2. **Always include the basics.** The role, safety rules and output format are always sent.
@@ -97,6 +98,13 @@ Others have tried picking parts of the prompt before. [ITR](https://arxiv.org/ab
 6. **Keep the cache working.** Model providers save the start of your prompt from one call to the next, so repeated calls are cheaper and faster. That only works if the start doesn't change. Manus calls this the most important number for an agent in production ([Ji, Manus, 2025](https://manus.im/blog/Context-Engineering-for-AI-Agents-Lessons-from-Building-Manus)).
 
 ## The design
+
+Here's the whole design at a glance. Each part is explained below.
+
+<figure>
+  <a href="/images/prompt-selector/design.svg"><img src="/images/prompt-selector/design.svg" alt="Design diagram. A section library (pinned core, policies, procedures, examples, reference) feeds the intelligent prompt selector, which reads the situation, scores every section with embeddings or a System One model, and chooses within a budget. The prompt for each call has a cached pinned core, the cached conversation so far, and a guidance block for this step. The agent model proposes an action. A pre-action check asks whether rules for that tool are missing: if yes, they are added and the step re-runs; if no, the tool runs and its result starts the next step. Every decision goes to a decision log." width="760" height="480" loading="lazy"></a>
+  <figcaption>The selector runs before every model call, and the pre-action check runs before every tool call.</figcaption>
+</figure>
 
 ### Write the system prompt as sections
 
@@ -112,11 +120,11 @@ Each section gets a few labels:
 ```
 
 - **Pinned sections** (role, safety, output format, how to call tools) are always sent.
-- **Everything else** is a candidate the filter can pick from.
+- **Everything else** is a candidate the selector can pick from.
 
 ### Describe what's happening right now
 
-At each step, the filter builds a short description of the current situation from:
+At each step, the selector builds a short description of the current situation from:
 
 - the user's latest message,
 - the agent's latest thought,
@@ -126,17 +134,17 @@ At each step, the filter builds a short description of the current situation fro
 ### Score each section
 
 ```
-score = how well it matches the situation   # the part I'm testing: embeddings or System One
+score = how well it matches the situation   # embeddings or System One
       + a bonus by kind                      # policies get a boost, examples don't
       + a bonus if it's about a tool used recently
       + a bonus if it was picked in the last few steps
 ```
 
-Then the filter adds anything the chosen sections depend on, and stops when it hits a token budget. Rules and policies get in with a low score, because missing one is costly. Only the best one or two examples get in. Background material fills whatever space is left.
+Then the selector adds anything the chosen sections depend on, and stops when it hits a token budget. Rules and policies get in with a low score, because missing one is costly. Only the best one or two examples get in. Background material fills whatever space is left.
 
 ### Check again before the agent acts
 
-The filter runs before the model call, so it can't know which tool the agent is about to use. So there's a second check after the model picks an action and before it runs. If the tool has sections that weren't sent (say, `issue_refund` without the refund-limit rule), the filter adds them and the step runs again. That extra call only happens when the filter missed something, and it means every tool call is made with its rules in view.
+The selector runs before the model call, so it can't know which tool the agent is about to use. So there's a second check after the model picks an action and before it runs. If the tool has sections that weren't sent (say, `issue_refund` without the refund-limit rule), the selector adds them and the step runs again. That extra call only happens when the selector missed something, and it means every tool call is made with its rules in view.
 
 ### Put the chosen sections at the end
 
@@ -192,7 +200,7 @@ System One models are a new kind of model that don't write text. They answer que
 
 This design uses **Jev** from TypeSafe AI. It has three kinds of question: Choice (pick one), Noul (yes or no, with a probability) and Score (a position on a scale).
 
-That lets the filter ask exactly what it wants to know, for every section, in one call:
+That lets the selector ask exactly what it needs to know, for every section, in one call:
 
 ```python
 from typesafe_sdk import Noul, TypeSafeClient
@@ -212,7 +220,7 @@ def system_one_match(client, situation, sections):
     return {sid: answer.probability for sid, answer in result.nouls.items()}
 ```
 
-Because the answer is a real probability, the cut-off means something. "Include any policy with at least a 20% chance of applying" is a rule you can reason about and tune. And the check still happens at a fixed point in my code, with cut-offs I set and log. That's the difference from skills: a model helps make the choice, but it doesn't decide whether the choice gets made.
+Because the answer is a real probability, the cut-off means something. "Include any policy with at least a 20% chance of applying" is a rule you can reason about and tune. And the check still happens at a fixed point in your code, with cut-offs you set and log. That's the difference from skills: a model helps make the choice, but it doesn't decide whether the choice gets made.
 
 There's early evidence this works. In a pre-registered study of agent memory, a single Jev ranking call over raw conversation turns did about as well as LLM-built memory when the token budget was tight ([Sharma and Lall, 2026](https://arxiv.org/abs/2609.34227)). Lyzr ran 21,314 routing and ranking calls on it for $0.72 ([Kumar, Lyzr, 2026](https://www.lyzr.ai/blog/jev-as-an-ai-router-and-controller/)). Neither looked at picking parts of a system prompt inside an agent loop.
 
@@ -220,11 +228,16 @@ One caution: sending your system prompt and conversations to another company's A
 
 ## What this post isn't about
 
-This filter is about the *instructions* side of the prompt. Agents have a second problem: tool results piling up in the conversation. That has its own research, such as hiding old tool results ([Lindenbauer et al., 2025](https://arxiv.org/abs/2508.21433)) and Anthropic's [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing). It's a topic for another post.
+This selector is about the *instructions* side of the prompt. Agents have a second problem: tool results piling up in the conversation. That has its own research, such as hiding old tool results ([Lindenbauer et al., 2025](https://arxiv.org/abs/2508.21433)) and Anthropic's [context editing](https://platform.claude.com/docs/en/build-with-claude/context-editing). It's a topic for another post.
 
 ## Next article
 
-The next article puts this design to the test. It compares the two ways of scoring, embeddings and Jev, against sending the full prompt and against skills. The tests use policy-heavy agent tasks and a prompt that grows from 20 to 500 rules.
+The next article puts this design to the test. It compares the two ways of scoring, embeddings and Jev, against sending the full prompt and against skills, using this methodology:
+
+<figure>
+  <a href="/images/prompt-selector/methodology.svg"><img src="/images/prompt-selector/methodology.svg" alt="Methodology diagram. Three task sets (tau-squared-bench policy-heavy support tasks, a rule-scaling set from 20 to 500 rules, and a coding set under a long style guide) run through five setups: A full prompt with no selector, B skills, C selector with embeddings, D selector with System One, and E embeddings then System One. Every setup uses the same agent model, tools and tasks, with each task run five times. Measures are tasks solved, rules followed, right sections picked, same result each run, and tokens, cost and speed. Only how the system prompt is put together changes; C, D and E differ only in how sections are scored." width="760" height="420" loading="lazy"></a>
+  <figcaption>Only the way the system prompt is put together changes between setups.</figcaption>
+</figure>
 
 If you've tamed a big system prompt in production, especially if skills worked better for you, I'd like to hear about it on [LinkedIn](https://www.linkedin.com/in/hrishikeshbharadwaj).
 
