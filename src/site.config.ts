@@ -40,6 +40,7 @@ export const TOPICS = [
 // "Coming soon" on the home page. Remove a title once the post is published,
 // or empty the list to hide the section.
 export const COMING_SOON = [
+  'Testing the intelligent prompt selector: System One vs embeddings',
   'What makes an agent reliable in production',
   'From classical ML to generative AI: what carried over',
   'System One models, explained',
